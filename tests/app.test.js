@@ -105,3 +105,18 @@ test('GET /api/tasks?priorite=haute filtre les tâches', async () => {
   const data = await res.json();
   assert.strictEqual(data.length, 2);
 });
+
+test('GET /api/tasks/stats compte les tâches', async () => {
+  for (const [titre, priorite] of [['A', 'haute'], ['B', 'basse']]) {
+    await fetch(`${base}/api/tasks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ titre, priorite }),
+    });
+  }
+  const res = await fetch(`${base}/api/tasks/stats`);
+  assert.strictEqual(res.status, 200);
+  const stats = await res.json();
+  assert.strictEqual(stats.total, 2);
+  assert.strictEqual(stats.parPriorite.haute, 1);
+});

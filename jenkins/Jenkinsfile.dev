@@ -1,0 +1,246 @@
+// =====================================================================
+// Pipeline 2 : Build complet sur push (branche dev)
+// Déclenché à chaque nouveau commit sur dev (scan du dépôt GitHub).
+// Construit, lance et teste l'application en parallèle sur Node 22, 24 et 26.
+// =====================================================================
+
+@groovy.transform.Field def STATUTS = [:]   // statut de chaque stage : PASSED / FAILED / NON EXECUTE
+@groovy.transform.Field def PORTS = [:]     // port local de chaque conteneur
+
+def statut(String stage, String valeur) { STATUTS[stage] = valeur }
+
+@NonCPS
+def lireVersion(String texte) {
+  def m = texte =~ /"version"\s*:\s*"([^"]+)"/
+  return m ? m[0][1] : 'inconnue'
+}
+
+// Build : tests unitaires (étape test du Dockerfile) puis image finale
+def construireImage(String v) {
+  sh label: "Build image Node ${v}", script: """#!/bin/bash
+    set -euo pipefail
+    echo "===== Build Node ${v} : tests unitaires puis image finale ====="
+    debut=\$(date +%s)
+    docker build --progress=plain --target test --build-arg NODE_VERSION=${v} \\
+      -t ${env.IMAGE}:${env.TAG_BASE}-node${v}-test . 2>&1 | tee logs/build-node${v}.log
+    docker build --progress=plain --build-arg NODE_VERSION=${v} \\
+      --build-arg APP_VERSION=${env.APP_VERSION} --build-arg GIT_COMMIT=${env.GIT_SHORT} \\
+      -t ${env.IMAGE}:${env.TAG_BASE}-node${v} . 2>&1 | tee -a logs/build-node${v}.log
+    echo "Durée du build Node ${v} : \$(( \$(date +%s) - debut )) s" | tee -a logs/build-node${v}.log
+  """
+}
+
+// Run : démarre le conteneur et attend que Docker le déclare "healthy"
+def lancerConteneur(String v) {
+  def nom = "${env.CONTENEUR}-node${v}"
+  sh label: "Run conteneur Node ${v}", script: """#!/bin/bash
+    set -euo pipefail
+    docker rm -f ${nom} >/dev/null 2>&1 || true
+    docker run -d --name ${nom} --label projet=gestion-taches --label build=${env.CONTENEUR} \\
+      -p 127.0.0.1::3000 ${env.IMAGE}:${env.TAG_BASE}-node${v}
+    for i in \$(seq 1 30); do
+      etat=\$(docker inspect -f '{{.State.Health.Status}}' ${nom})
+      echo "Conteneur ${nom} : \$etat (\$i/30)"
+      if [ "\$etat" = "healthy" ]; then exit 0; fi
+      sleep 2
+    done
+    echo "Le conteneur ${nom} n'est pas devenu healthy :"
+    docker logs ${nom}
+    exit 1
+  """
+  PORTS[v] = sh(script: "docker port ${nom} 3000/tcp | head -1 | awk -F: '{print \$NF}'", returnStdout: true).trim()
+  echo "Application Node ${v} disponible sur http://127.0.0.1:${PORTS[v]}"
+}
+
+// Smoke test : le script renvoie 0 (PASSED) ou 1 (FAILED)
+def smoke(String stage, String v) {
+  def code = sh(label: "Smoke test Node ${v}", returnStatus: true,
+                script: "scripts/smoke_test.sh http://127.0.0.1:${PORTS[v]} reports/smoke-node${v} node${v}")
+  statut(stage, code == 0 ? 'PASSED' : 'FAILED')
+  if (code != 0) {
+    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+      error("Smoke test Node ${v} : FAILED")
+    }
+  }
+}
+
+// Rapport de pipeline (Markdown + JSON) avec le statut de chaque stage
+def ecrireRapport() {
+  def resultat = currentBuild.currentResult == 'SUCCESS' ? 'PASSED' : 'FAILED'
+  def md = "# Rapport de pipeline : ${env.JOB_NAME} #${env.BUILD_NUMBER}\n\n" +
+           "- Pipeline : Build complet sur push (branche dev)\n" +
+           "- Branche : ${env.BRANCH_NAME}\n- Commit : ${env.GIT_SHORT}\n" +
+           "- Version de l'application : ${env.APP_VERSION}\n" +
+           "- Runtimes : Node 22, 24, 26 (en parallèle)\n" +
+           "- Durée : ${currentBuild.durationString.replace(' and counting', '')}\n" +
+           "- Résultat global : **${resultat}**\n\n| Stage | Statut |\n|---|---|\n"
+  def json = "{\n  \"pipeline\": \"${env.JOB_NAME}\",\n  \"build\": ${env.BUILD_NUMBER},\n" +
+             "  \"commit\": \"${env.GIT_SHORT}\",\n  \"resultat\": \"${resultat}\",\n  \"stages\": {\n"
+  def lignes = []
+  for (e in STATUTS) {
+    md += "| ${e.key} | ${e.value} |\n"
+    lignes << "    \"${e.key}\": \"${e.value}\""
+  }
+  json += lignes.join(',\n') + "\n  }\n}\n"
+  writeFile file: 'reports/rapport-pipeline.md', text: md
+  writeFile file: 'reports/rapport-pipeline.json', text: json
+  echo md
+}
+
+pipeline {
+  agent any
+
+  options {
+    skipDefaultCheckout()
+    timestamps()
+    disableConcurrentBuilds()
+    timeout(time: 30, unit: 'MINUTES')
+    buildDiscarder(logRotator(numToKeepStr: '20', artifactNumToKeepStr: '10'))
+  }
+
+  environment {
+    IMAGE = 'gestion-taches-api'
+    TAG_BASE = "dev-${env.BUILD_NUMBER}"
+    CONTENEUR = "gt-dev-${env.BUILD_NUMBER}"
+  }
+
+  stages {
+    stage('Checkout') {
+      steps {
+        script {
+          for (s in ['Checkout', 'Setup', 'Build Node 22', 'Build Node 24', 'Build Node 26',
+                     'Run (Docker)', 'Smoke Node 22', 'Smoke Node 24', 'Smoke Node 26',
+                     'Archive Artifacts', 'Cleanup']) { STATUTS[s] = 'NON EXECUTE' }
+        }
+        echo '===== Récupération du code depuis GitHub ====='
+        checkout scm
+        script {
+          env.GIT_SHORT = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+          currentBuild.displayName = "#${env.BUILD_NUMBER} dev ${env.GIT_SHORT}"
+        }
+        sh label: 'Dernier commit', script: 'git log -1 --pretty="Commit %h par %an : %s"'
+      }
+      post {
+        success { script { statut('Checkout', 'PASSED') } }
+        unsuccessful { script { statut('Checkout', 'FAILED') } }
+      }
+    }
+
+    stage('Setup') {
+      steps {
+        sh label: 'Vérification des outils', script: '''#!/bin/bash
+          set -euo pipefail
+          echo "===== Préparation de l'environnement ====="
+          git --version
+          docker version --format 'Docker client {{.Client.Version}} / serveur {{.Server.Version}}'
+          docker info > /dev/null && echo "Démon Docker : OK"
+          echo "Espace disque libre : $(df -h . | awk 'NR==2 {print $4}')"
+          rm -rf logs reports && mkdir -p logs reports
+          chmod +x scripts/smoke_test.sh
+        '''
+        script {
+          env.APP_VERSION = lireVersion(readFile('package.json'))
+          echo "Version de l'application : ${env.APP_VERSION}"
+        }
+      }
+      post {
+        success { script { statut('Setup', 'PASSED') } }
+        unsuccessful { script { statut('Setup', 'FAILED') } }
+      }
+    }
+
+    stage('Build') {
+      parallel {
+        stage('Build Node 22') {
+          steps { script { construireImage('22') } }
+          post {
+            success { script { statut(STAGE_NAME, 'PASSED') } }
+            unsuccessful { script { statut(STAGE_NAME, 'FAILED') } }
+          }
+        }
+        stage('Build Node 24') {
+          steps { script { construireImage('24') } }
+          post {
+            success { script { statut(STAGE_NAME, 'PASSED') } }
+            unsuccessful { script { statut(STAGE_NAME, 'FAILED') } }
+          }
+        }
+        stage('Build Node 26') {
+          steps { script { construireImage('26') } }
+          post {
+            success { script { statut(STAGE_NAME, 'PASSED') } }
+            unsuccessful { script { statut(STAGE_NAME, 'FAILED') } }
+          }
+        }
+      }
+    }
+
+    stage('Run (Docker)') {
+      steps {
+        script {
+          for (v in ['22', '24', '26']) { lancerConteneur(v) }
+        }
+        sh label: 'Conteneurs lancés', script: "docker ps --filter label=build=${env.CONTENEUR} --format 'table {{.Names}}\\t{{.Status}}\\t{{.Ports}}'"
+      }
+      post {
+        success { script { statut('Run (Docker)', 'PASSED') } }
+        unsuccessful { script { statut('Run (Docker)', 'FAILED') } }
+      }
+    }
+
+    stage('Smoke Test') {
+      parallel {
+        stage('Smoke Node 22') { steps { script { smoke(STAGE_NAME, '22') } } }
+        stage('Smoke Node 24') { steps { script { smoke(STAGE_NAME, '24') } } }
+        stage('Smoke Node 26') { steps { script { smoke(STAGE_NAME, '26') } } }
+      }
+    }
+
+    stage('Archive Artifacts') {
+      steps {
+        sh label: 'Informations sur les images', script: """
+          docker images ${env.IMAGE} --filter reference='${env.IMAGE}:${env.TAG_BASE}-*' \\
+            --format 'table {{.Repository}}:{{.Tag}}\\t{{.Size}}' > reports/images.txt
+          cat reports/images.txt
+        """
+        archiveArtifacts artifacts: 'logs/**, reports/**', fingerprint: true, allowEmptyArchive: true
+      }
+      post {
+        success { script { statut('Archive Artifacts', 'PASSED') } }
+        unsuccessful { script { statut('Archive Artifacts', 'FAILED') } }
+      }
+    }
+
+    stage('Cleanup') {
+      steps {
+        sh label: 'Suppression des conteneurs et images du build', script: """
+          docker rm -f \$(docker ps -aq --filter label=build=${env.CONTENEUR}) 2>/dev/null || true
+          docker rmi ${env.IMAGE}:${env.TAG_BASE}-node22-test ${env.IMAGE}:${env.TAG_BASE}-node24-test ${env.IMAGE}:${env.TAG_BASE}-node26-test 2>/dev/null || true
+          docker image prune -f > /dev/null
+          echo "Nettoyage terminé"
+        """
+      }
+      post {
+        success { script { statut('Cleanup', 'PASSED') } }
+        unsuccessful { script { statut('Cleanup', 'FAILED') } }
+      }
+    }
+  }
+
+  post {
+    always {
+      // Même si un stage a échoué : on arrête les conteneurs et on archive le rapport
+      sh "docker rm -f \$(docker ps -aq --filter label=build=${env.CONTENEUR}) 2>/dev/null || true"
+      script {
+        ecrireRapport()
+        def resultat = currentBuild.currentResult == 'SUCCESS' ? 'PASSED' : 'FAILED'
+        currentBuild.description = "Node 22 / 24 / 26 · v${env.APP_VERSION} · ${resultat}"
+      }
+      junit testResults: 'reports/**/*.xml', allowEmptyResults: true, skipMarkingBuildUnstable: true
+      archiveArtifacts artifacts: 'logs/**, reports/**', fingerprint: true, allowEmptyArchive: true
+    }
+    success { echo 'Résultat du pipeline : PASSED' }
+    failure { echo 'Résultat du pipeline : FAILED' }
+    cleanup { cleanWs() }
+  }
+}

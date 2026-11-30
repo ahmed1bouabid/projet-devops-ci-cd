@@ -1,0 +1,214 @@
+// =====================================================================
+// Pipeline 1 : Build & Smoke sur Pull Request (vers dev)
+// Déclenché à l'ouverture (et à chaque mise à jour) d'une Pull Request.
+// Retour rapide : un seul runtime (Node 24, LTS), le statut est affiché sur GitHub.
+// =====================================================================
+
+@groovy.transform.Field def STATUTS = [:]
+@groovy.transform.Field def PORT = ''
+
+def statut(String stage, String valeur) { STATUTS[stage] = valeur }
+
+@NonCPS
+def lireVersion(String texte) {
+  def m = texte =~ /"version"\s*:\s*"([^"]+)"/
+  return m ? m[0][1] : 'inconnue'
+}
+
+def ecrireRapport() {
+  def resultat = currentBuild.currentResult == 'SUCCESS' ? 'PASSED' : 'FAILED'
+  def md = "# Rapport de pipeline : ${env.JOB_NAME} #${env.BUILD_NUMBER}\n\n" +
+           "- Pipeline : Build & Smoke sur Pull Request\n" +
+           "- Pull Request : #${env.CHANGE_ID} « ${env.CHANGE_TITLE} »\n" +
+           "- Branche : ${env.CHANGE_BRANCH} vers ${env.CHANGE_TARGET}\n- Commit testé : ${env.GIT_SHORT}\n" +
+           "- Version de l'application : ${env.APP_VERSION}\n- Runtime : Node 24\n" +
+           "- Durée : ${currentBuild.durationString.replace(' and counting', '')}\n" +
+           "- Résultat global : **${resultat}**\n\n| Stage | Statut |\n|---|---|\n"
+  def json = "{\n  \"pipeline\": \"${env.JOB_NAME}\",\n  \"build\": ${env.BUILD_NUMBER},\n" +
+             "  \"pull_request\": ${env.CHANGE_ID},\n  \"commit\": \"${env.GIT_SHORT}\",\n" +
+             "  \"resultat\": \"${resultat}\",\n  \"stages\": {\n"
+  def lignes = []
+  for (e in STATUTS) {
+    md += "| ${e.key} | ${e.value} |\n"
+    lignes << "    \"${e.key}\": \"${e.value}\""
+  }
+  json += lignes.join(',\n') + "\n  }\n}\n"
+  writeFile file: 'reports/rapport-pipeline.md', text: md
+  writeFile file: 'reports/rapport-pipeline.json', text: json
+  echo md
+}
+
+pipeline {
+  agent any
+
+  options {
+    skipDefaultCheckout()
+    timestamps()
+    timeout(time: 20, unit: 'MINUTES')
+    buildDiscarder(logRotator(numToKeepStr: '20', artifactNumToKeepStr: '10'))
+  }
+
+  environment {
+    IMAGE = 'gestion-taches-api'
+    NODE_VERSION = '24'
+    TAG_BASE = "pr-${env.CHANGE_ID}-${env.BUILD_NUMBER}"
+    CONTENEUR = "gt-pr-${env.CHANGE_ID}-${env.BUILD_NUMBER}"
+  }
+
+  stages {
+    stage('Checkout') {
+      steps {
+        script {
+          for (s in ['Checkout', 'Setup', 'Build', 'Run (Docker)', 'Smoke Test', 'Archive Artifacts', 'Cleanup']) {
+            STATUTS[s] = 'NON EXECUTE'
+          }
+        }
+        echo "===== Récupération de la Pull Request #${env.CHANGE_ID} (${env.CHANGE_BRANCH} vers ${env.CHANGE_TARGET}) ====="
+        checkout scm
+        script {
+          env.GIT_SHORT = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+          currentBuild.displayName = "#${env.BUILD_NUMBER} PR-${env.CHANGE_ID} ${env.CHANGE_BRANCH}"
+        }
+        sh label: 'Commits de la Pull Request', script: 'git log -3 --pretty="%h %an : %s"'
+      }
+      post {
+        success { script { statut('Checkout', 'PASSED') } }
+        unsuccessful { script { statut('Checkout', 'FAILED') } }
+      }
+    }
+
+    stage('Setup') {
+      steps {
+        script {
+          // Ce pipeline teste les Pull Requests vers dev (et la PR de release dev vers main)
+          if (!(env.CHANGE_TARGET in ['dev', 'main'])) {
+            error("Pull Request vers ${env.CHANGE_TARGET} : seules les PR vers dev ou main sont acceptées")
+          }
+        }
+        sh label: 'Vérification des outils', script: '''#!/bin/bash
+          set -euo pipefail
+          echo "===== Préparation de l'environnement ====="
+          git --version
+          docker version --format 'Docker client {{.Client.Version}} / serveur {{.Server.Version}}'
+          docker info > /dev/null && echo "Démon Docker : OK"
+          echo "Espace disque libre : $(df -h . | awk 'NR==2 {print $4}')"
+          rm -rf logs reports && mkdir -p logs reports
+          chmod +x scripts/smoke_test.sh
+        '''
+        script {
+          env.APP_VERSION = lireVersion(readFile('package.json'))
+          echo "Version de l'application : ${env.APP_VERSION}"
+        }
+      }
+      post {
+        success { script { statut('Setup', 'PASSED') } }
+        unsuccessful { script { statut('Setup', 'FAILED') } }
+      }
+    }
+
+    stage('Build') {
+      steps {
+        sh label: "Build image Node ${NODE_VERSION}", script: '''#!/bin/bash
+          set -euo pipefail
+          echo "===== Build Node $NODE_VERSION : tests unitaires puis image finale ====="
+          debut=$(date +%s)
+          docker build --progress=plain --target test --build-arg NODE_VERSION=$NODE_VERSION \
+            -t $IMAGE:$TAG_BASE-test . 2>&1 | tee logs/build-node$NODE_VERSION.log
+          docker build --progress=plain --build-arg NODE_VERSION=$NODE_VERSION \
+            --build-arg APP_VERSION=$APP_VERSION --build-arg GIT_COMMIT=$GIT_SHORT \
+            -t $IMAGE:$TAG_BASE . 2>&1 | tee -a logs/build-node$NODE_VERSION.log
+          echo "Durée du build : $(( $(date +%s) - debut )) s" | tee -a logs/build-node$NODE_VERSION.log
+        '''
+      }
+      post {
+        success { script { statut('Build', 'PASSED') } }
+        unsuccessful { script { statut('Build', 'FAILED') } }
+      }
+    }
+
+    stage('Run (Docker)') {
+      steps {
+        sh label: 'Démarrage du conteneur', script: '''#!/bin/bash
+          set -euo pipefail
+          docker rm -f $CONTENEUR >/dev/null 2>&1 || true
+          docker run -d --name $CONTENEUR --label projet=gestion-taches --label build=$CONTENEUR \
+            -p 127.0.0.1::3000 $IMAGE:$TAG_BASE
+          for i in $(seq 1 30); do
+            etat=$(docker inspect -f '{{.State.Health.Status}}' $CONTENEUR)
+            echo "Conteneur $CONTENEUR : $etat ($i/30)"
+            if [ "$etat" = "healthy" ]; then exit 0; fi
+            sleep 2
+          done
+          echo "Le conteneur n'est pas devenu healthy :"
+          docker logs $CONTENEUR
+          exit 1
+        '''
+        script {
+          PORT = sh(script: "docker port ${env.CONTENEUR} 3000/tcp | head -1 | awk -F: '{print \$NF}'", returnStdout: true).trim()
+          echo "Application disponible sur http://127.0.0.1:${PORT}"
+        }
+      }
+      post {
+        success { script { statut('Run (Docker)', 'PASSED') } }
+        unsuccessful { script { statut('Run (Docker)', 'FAILED') } }
+      }
+    }
+
+    stage('Smoke Test') {
+      steps {
+        script {
+          def code = sh(label: 'Smoke test', returnStatus: true,
+                        script: "scripts/smoke_test.sh http://127.0.0.1:${PORT} reports/smoke-node${env.NODE_VERSION} node${env.NODE_VERSION}")
+          statut('Smoke Test', code == 0 ? 'PASSED' : 'FAILED')
+          if (code != 0) {
+            catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+              error('Smoke test : FAILED (voir reports/smoke-node24/smoke-results.txt)')
+            }
+          }
+        }
+      }
+    }
+
+    stage('Archive Artifacts') {
+      steps {
+        sh label: "Taille de l'image", script: 'docker images $IMAGE:$TAG_BASE --format "{{.Repository}}:{{.Tag}} {{.Size}}" | tee reports/image.txt'
+        archiveArtifacts artifacts: 'logs/**, reports/**', fingerprint: true, allowEmptyArchive: true
+      }
+      post {
+        success { script { statut('Archive Artifacts', 'PASSED') } }
+        unsuccessful { script { statut('Archive Artifacts', 'FAILED') } }
+      }
+    }
+
+    stage('Cleanup') {
+      steps {
+        sh label: 'Suppression du conteneur et des images de la PR', script: '''
+          docker rm -f $CONTENEUR 2>/dev/null || true
+          docker rmi $IMAGE:$TAG_BASE $IMAGE:$TAG_BASE-test 2>/dev/null || true
+          docker image prune -f > /dev/null
+          echo "Nettoyage terminé"
+        '''
+      }
+      post {
+        success { script { statut('Cleanup', 'PASSED') } }
+        unsuccessful { script { statut('Cleanup', 'FAILED') } }
+      }
+    }
+  }
+
+  post {
+    always {
+      sh 'docker rm -f $CONTENEUR 2>/dev/null || true'
+      script {
+        ecrireRapport()
+        def resultat = currentBuild.currentResult == 'SUCCESS' ? 'PASSED' : 'FAILED'
+        currentBuild.description = "PR #${env.CHANGE_ID} ${env.CHANGE_BRANCH} vers ${env.CHANGE_TARGET} · ${resultat}"
+      }
+      junit testResults: 'reports/**/*.xml', allowEmptyResults: true, skipMarkingBuildUnstable: true
+      archiveArtifacts artifacts: 'logs/**, reports/**', fingerprint: true, allowEmptyArchive: true
+    }
+    success { echo 'Résultat du pipeline : PASSED' }
+    failure { echo 'Résultat du pipeline : FAILED' }
+    cleanup { cleanWs() }
+  }
+}

@@ -1,0 +1,12 @@
+node_modules
+npm-debug.log
+.git
+.gitignore
+jenkins
+scripts
+logs
+reports
+artifacts
+*.md
+Dockerfile
+.dockerignore

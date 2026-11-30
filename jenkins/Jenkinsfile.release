@@ -1,0 +1,303 @@
+// =====================================================================
+// Pipeline 3 : Build versionné (tag vX.Y.Z) avec archivage d'artefacts
+// Déclenché par la création d'un tag vX.Y.Z sur GitHub.
+// Vérifie la version, construit les images versionnées en parallèle (Node 22, 24, 26),
+// les teste, archive l'image Docker et déploie la version sur le port 8081.
+// =====================================================================
+
+@groovy.transform.Field def STATUTS = [:]
+@groovy.transform.Field def PORTS = [:]
+
+def statut(String stage, String valeur) { STATUTS[stage] = valeur }
+
+@NonCPS
+def lireVersion(String texte) {
+  def m = texte =~ /"version"\s*:\s*"([^"]+)"/
+  return m ? m[0][1] : 'inconnue'
+}
+
+def construireImage(String v) {
+  sh label: "Build image ${env.TAG_NAME} Node ${v}", script: """#!/bin/bash
+    set -euo pipefail
+    echo "===== Build ${env.TAG_NAME} Node ${v} : tests unitaires puis image finale ====="
+    debut=\$(date +%s)
+    docker build --progress=plain --target test --build-arg NODE_VERSION=${v} \\
+      -t ${env.IMAGE}:${env.TAG_NAME}-node${v}-test . 2>&1 | tee logs/build-node${v}.log
+    docker build --progress=plain --build-arg NODE_VERSION=${v} \\
+      --build-arg APP_VERSION=${env.APP_VERSION} --build-arg GIT_COMMIT=${env.GIT_SHORT} \\
+      -t ${env.IMAGE}:${env.TAG_NAME}-node${v} . 2>&1 | tee -a logs/build-node${v}.log
+    echo "Durée du build Node ${v} : \$(( \$(date +%s) - debut )) s" | tee -a logs/build-node${v}.log
+  """
+}
+
+def lancerConteneur(String v) {
+  def nom = "${env.CONTENEUR}-node${v}"
+  sh label: "Run conteneur Node ${v}", script: """#!/bin/bash
+    set -euo pipefail
+    docker rm -f ${nom} >/dev/null 2>&1 || true
+    docker run -d --name ${nom} --label projet=gestion-taches --label build=${env.CONTENEUR} \\
+      -p 127.0.0.1::3000 ${env.IMAGE}:${env.TAG_NAME}-node${v}
+    for i in \$(seq 1 30); do
+      etat=\$(docker inspect -f '{{.State.Health.Status}}' ${nom})
+      echo "Conteneur ${nom} : \$etat (\$i/30)"
+      if [ "\$etat" = "healthy" ]; then exit 0; fi
+      sleep 2
+    done
+    docker logs ${nom}
+    exit 1
+  """
+  PORTS[v] = sh(script: "docker port ${nom} 3000/tcp | head -1 | awk -F: '{print \$NF}'", returnStdout: true).trim()
+  echo "Application ${env.TAG_NAME} Node ${v} disponible sur http://127.0.0.1:${PORTS[v]}"
+}
+
+def smoke(String stage, String v) {
+  def code = sh(label: "Smoke test Node ${v}", returnStatus: true,
+                script: "scripts/smoke_test.sh http://127.0.0.1:${PORTS[v]} reports/smoke-node${v} node${v}")
+  statut(stage, code == 0 ? 'PASSED' : 'FAILED')
+  if (code != 0) {
+    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+      error("Smoke test ${env.TAG_NAME} Node ${v} : FAILED")
+    }
+  }
+}
+
+def ecrireRapport() {
+  def resultat = currentBuild.currentResult == 'SUCCESS' ? 'PASSED' : 'FAILED'
+  def md = "# Rapport de pipeline : ${env.JOB_NAME} #${env.BUILD_NUMBER}\n\n" +
+           "- Pipeline : Build versionné (tag)\n- Tag : ${env.TAG_NAME}\n- Commit : ${env.GIT_SHORT}\n" +
+           "- Version dans package.json : ${env.APP_VERSION}\n" +
+           "- Runtimes : Node 22, 24, 26 (en parallèle), image publiée : ${env.IMAGE}:${env.TAG_NAME} (Node 24)\n" +
+           "- Durée : ${currentBuild.durationString.replace(' and counting', '')}\n" +
+           "- Résultat global : **${resultat}**\n\n| Stage | Statut |\n|---|---|\n"
+  def json = "{\n  \"pipeline\": \"${env.JOB_NAME}\",\n  \"build\": ${env.BUILD_NUMBER},\n" +
+             "  \"tag\": \"${env.TAG_NAME}\",\n  \"commit\": \"${env.GIT_SHORT}\",\n" +
+             "  \"resultat\": \"${resultat}\",\n  \"stages\": {\n"
+  def lignes = []
+  for (e in STATUTS) {
+    md += "| ${e.key} | ${e.value} |\n"
+    lignes << "    \"${e.key}\": \"${e.value}\""
+  }
+  json += lignes.join(',\n') + "\n  }\n}\n"
+  writeFile file: 'reports/rapport-pipeline.md', text: md
+  writeFile file: 'reports/rapport-pipeline.json', text: json
+  echo md
+}
+
+pipeline {
+  agent any
+
+  options {
+    skipDefaultCheckout()
+    timestamps()
+    disableConcurrentBuilds()
+    timeout(time: 30, unit: 'MINUTES')
+    buildDiscarder(logRotator(numToKeepStr: '20', artifactNumToKeepStr: '10'))
+  }
+
+  environment {
+    IMAGE = 'gestion-taches-api'
+    CONTENEUR = "gt-release-${env.BUILD_NUMBER}"
+    PORT_DEPLOIEMENT = '8081'
+  }
+
+  stages {
+    stage('Checkout') {
+      steps {
+        script {
+          for (s in ['Checkout', 'Setup', 'Build Node 22', 'Build Node 24', 'Build Node 26',
+                     'Run (Docker)', 'Smoke Node 22', 'Smoke Node 24', 'Smoke Node 26',
+                     'Archive Artifacts', 'Deploy (port 8081)', 'Cleanup']) { STATUTS[s] = 'NON EXECUTE' }
+        }
+        echo "===== Récupération du tag ${env.TAG_NAME} ====="
+        checkout scm
+        // Les autres tags servent à écrire les notes de version (changements depuis le tag précédent)
+        sh label: 'Récupération des tags', script: 'git fetch --tags --force --quiet || true'
+        script {
+          env.GIT_SHORT = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+          currentBuild.displayName = "#${env.BUILD_NUMBER} ${env.TAG_NAME}"
+        }
+      }
+      post {
+        success { script { statut('Checkout', 'PASSED') } }
+        unsuccessful { script { statut('Checkout', 'FAILED') } }
+      }
+    }
+
+    stage('Setup') {
+      steps {
+        sh label: 'Vérification des outils', script: '''#!/bin/bash
+          set -euo pipefail
+          echo "===== Préparation de l'environnement ====="
+          git --version
+          docker version --format 'Docker client {{.Client.Version}} / serveur {{.Server.Version}}'
+          docker info > /dev/null && echo "Démon Docker : OK"
+          echo "Espace disque libre : $(df -h . | awk 'NR==2 {print $4}')"
+          rm -rf logs reports artifacts && mkdir -p logs reports artifacts
+          chmod +x scripts/smoke_test.sh
+        '''
+        script {
+          env.APP_VERSION = lireVersion(readFile('package.json'))
+          echo "Tag : ${env.TAG_NAME} / version dans package.json : ${env.APP_VERSION}"
+          // Règle de versionning : le tag doit être de la forme vX.Y.Z ...
+          if (!(env.TAG_NAME ==~ /^v\d+\.\d+\.\d+$/)) {
+            error("Le tag ${env.TAG_NAME} ne respecte pas le format vX.Y.Z")
+          }
+          // ... et correspondre à la version écrite dans package.json
+          if (env.TAG_NAME != "v${env.APP_VERSION}") {
+            error("Le tag ${env.TAG_NAME} ne correspond pas à la version ${env.APP_VERSION} de package.json")
+          }
+          echo "Version vérifiée : ${env.TAG_NAME}"
+        }
+      }
+      post {
+        success { script { statut('Setup', 'PASSED') } }
+        unsuccessful { script { statut('Setup', 'FAILED') } }
+      }
+    }
+
+    stage('Build') {
+      parallel {
+        stage('Build Node 22') {
+          steps { script { construireImage('22') } }
+          post {
+            success { script { statut(STAGE_NAME, 'PASSED') } }
+            unsuccessful { script { statut(STAGE_NAME, 'FAILED') } }
+          }
+        }
+        stage('Build Node 24') {
+          steps { script { construireImage('24') } }
+          post {
+            success { script { statut(STAGE_NAME, 'PASSED') } }
+            unsuccessful { script { statut(STAGE_NAME, 'FAILED') } }
+          }
+        }
+        stage('Build Node 26') {
+          steps { script { construireImage('26') } }
+          post {
+            success { script { statut(STAGE_NAME, 'PASSED') } }
+            unsuccessful { script { statut(STAGE_NAME, 'FAILED') } }
+          }
+        }
+      }
+    }
+
+    stage('Run (Docker)') {
+      steps {
+        script {
+          for (v in ['22', '24', '26']) { lancerConteneur(v) }
+        }
+        sh label: 'Conteneurs lancés', script: "docker ps --filter label=build=${env.CONTENEUR} --format 'table {{.Names}}\\t{{.Status}}\\t{{.Ports}}'"
+      }
+      post {
+        success { script { statut('Run (Docker)', 'PASSED') } }
+        unsuccessful { script { statut('Run (Docker)', 'FAILED') } }
+      }
+    }
+
+    stage('Smoke Test') {
+      parallel {
+        stage('Smoke Node 22') { steps { script { smoke(STAGE_NAME, '22') } } }
+        stage('Smoke Node 24') { steps { script { smoke(STAGE_NAME, '24') } } }
+        stage('Smoke Node 26') { steps { script { smoke(STAGE_NAME, '26') } } }
+      }
+    }
+
+    stage('Archive Artifacts') {
+      steps {
+        sh label: 'Image versionnée, empreinte et notes de version', script: '''#!/bin/bash
+          set -euo pipefail
+          # Image principale de la version (Node 24 LTS)
+          docker tag $IMAGE:$TAG_NAME-node24 $IMAGE:$TAG_NAME
+          docker save $IMAGE:$TAG_NAME | gzip -1 > artifacts/$IMAGE-$TAG_NAME.tar.gz
+          (cd artifacts && shasum -a 256 $IMAGE-$TAG_NAME.tar.gz > $IMAGE-$TAG_NAME.tar.gz.sha256)
+          docker images $IMAGE --filter reference="$IMAGE:$TAG_NAME*" \
+            --format 'table {{.Repository}}:{{.Tag}}\t{{.Size}}' | grep -v -- '-test' > reports/images.txt
+
+          # Notes de version : commits depuis le tag précédent
+          precedent=$(git describe --tags --abbrev=0 "$TAG_NAME^" 2>/dev/null || true)
+          {
+            echo "# Notes de version $TAG_NAME"
+            echo
+            echo "- Date : $(date '+%d/%m/%Y %H:%M')"
+            echo "- Commit : $GIT_SHORT"
+            echo "- Image Docker : $IMAGE:$TAG_NAME (archive artifacts/$IMAGE-$TAG_NAME.tar.gz)"
+            echo
+            if [ -n "$precedent" ]; then
+              echo "## Changements depuis $precedent"
+              git log --pretty='- %s (%h)' "$precedent..$TAG_NAME"
+            else
+              echo "## Changements (première version)"
+              git log --pretty='- %s (%h)' "$TAG_NAME"
+            fi
+          } > artifacts/release-notes-$TAG_NAME.md
+          cat artifacts/release-notes-$TAG_NAME.md
+          ls -lh artifacts
+        '''
+        archiveArtifacts artifacts: 'artifacts/**, logs/**, reports/**', fingerprint: true, allowEmptyArchive: true
+        script {
+          // Un build de version est gardé pour toujours dans Jenkins
+          try { currentBuild.keepLog = true } catch (e) { echo "keepLog non autorisé : ${e.message}" }
+        }
+      }
+      post {
+        success { script { statut('Archive Artifacts', 'PASSED') } }
+        unsuccessful { script { statut('Archive Artifacts', 'FAILED') } }
+      }
+    }
+
+    stage('Deploy (port 8081)') {
+      when { expression { currentBuild.currentResult == 'SUCCESS' } }
+      steps {
+        sh label: 'Déploiement local de la version', script: '''#!/bin/bash
+          set -euo pipefail
+          docker rm -f gestion-taches-prod >/dev/null 2>&1 || true
+          docker run -d --name gestion-taches-prod --restart unless-stopped \
+            -p $PORT_DEPLOIEMENT:3000 $IMAGE:$TAG_NAME
+          for i in $(seq 1 30); do
+            etat=$(docker inspect -f '{{.State.Health.Status}}' gestion-taches-prod)
+            if [ "$etat" = "healthy" ]; then break; fi
+            sleep 2
+          done
+          echo "Version déployée :"
+          curl -s http://127.0.0.1:$PORT_DEPLOIEMENT/api/version | tee reports/version-deployee.json
+          echo
+        '''
+      }
+      post {
+        success { script { statut('Deploy (port 8081)', 'PASSED') } }
+        unsuccessful { script { statut('Deploy (port 8081)', 'FAILED') } }
+      }
+    }
+
+    stage('Cleanup') {
+      steps {
+        sh label: 'Suppression des conteneurs de test', script: '''
+          docker rm -f $(docker ps -aq --filter label=build=$CONTENEUR) 2>/dev/null || true
+          docker rmi $IMAGE:$TAG_NAME-node22-test $IMAGE:$TAG_NAME-node24-test $IMAGE:$TAG_NAME-node26-test 2>/dev/null || true
+          docker image prune -f > /dev/null
+          echo "Nettoyage terminé (les images versionnées sont gardées)"
+        '''
+      }
+      post {
+        success { script { statut('Cleanup', 'PASSED') } }
+        unsuccessful { script { statut('Cleanup', 'FAILED') } }
+      }
+    }
+  }
+
+  post {
+    always {
+      sh 'docker rm -f $(docker ps -aq --filter label=build=$CONTENEUR) 2>/dev/null || true'
+      script {
+        ecrireRapport()
+        def resultat = currentBuild.currentResult == 'SUCCESS' ? 'PASSED' : 'FAILED'
+        currentBuild.description = "Version ${env.TAG_NAME} · Node 22 / 24 / 26 · ${resultat}"
+      }
+      junit testResults: 'reports/**/*.xml', allowEmptyResults: true, skipMarkingBuildUnstable: true
+      archiveArtifacts artifacts: 'reports/**', fingerprint: true, allowEmptyArchive: true
+    }
+    success { echo "Résultat du pipeline : PASSED, version ${env.TAG_NAME} archivée et déployée" }
+    failure { echo 'Résultat du pipeline : FAILED' }
+    cleanup { cleanWs() }
+  }
+}

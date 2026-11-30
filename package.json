@@ -1,0 +1,17 @@
+{
+  "name": "gestion-taches-api",
+  "version": "1.0.0",
+  "description": "API REST de gestion des tâches, utilisée pour le projet DevOps (Git, Jenkins, Docker)",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "express": "^4.22.3"
+  }
+}

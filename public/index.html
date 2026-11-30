@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Gestion des tâches</title>
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; color: #222; }
+    h1 { color: #1f6fb2; }
+    form { display: flex; gap: 8px; margin-bottom: 16px; }
+    input { flex: 1; padding: 8px; }
+    button { padding: 8px 14px; background: #1f6fb2; color: #fff; border: none; cursor: pointer; }
+    li { padding: 6px 0; border-bottom: 1px solid #eee; }
+    .info { color: #666; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <h1>Gestion des tâches</h1>
+  <p class="info" id="version">Chargement...</p>
+  <form id="formulaire">
+    <input id="titre" placeholder="Nouvelle tâche" required>
+    <button type="submit">Ajouter</button>
+  </form>
+  <ul id="liste"></ul>
+
+  <script>
+    async function charger() {
+      const v = await (await fetch('/api/version')).json();
+      document.getElementById('version').textContent =
+        'Version ' + v.version + ' | Node ' + v.node + ' | commit ' + v.commit;
+      const taches = await (await fetch('/api/tasks')).json();
+      document.getElementById('liste').innerHTML = taches
+        .map((t) => '<li>' + t.id + '. ' + t.titre + (t.terminee ? ' (terminée)' : '') + '</li>')
+        .join('');
+    }
+
+    document.getElementById('formulaire').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const champ = document.getElementById('titre');
+      await fetch('/api/tasks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ titre: champ.value }),
+      });
+      champ.value = '';
+      charger();
+    });
+
+    charger();
+  </script>
+</body>
+</html>

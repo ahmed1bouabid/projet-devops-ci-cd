@@ -74,3 +74,34 @@ test('PUT puis DELETE sur une tâche', async () => {
   const get = await fetch(`${base}/api/tasks/1`);
   assert.strictEqual(get.status, 404);
 });
+
+test('une tâche a la priorité normale par défaut', async () => {
+  const res = await fetch(`${base}/api/tasks`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ titre: 'Réviser Docker' }),
+  });
+  assert.strictEqual((await res.json()).priorite, 'normale');
+});
+
+test('POST /api/tasks refuse une priorité invalide', async () => {
+  const res = await fetch(`${base}/api/tasks`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ titre: 'Tâche', priorite: 'urgente' }),
+  });
+  assert.strictEqual(res.status, 400);
+});
+
+test('GET /api/tasks?priorite=haute filtre les tâches', async () => {
+  for (const [titre, priorite] of [['A', 'haute'], ['B', 'basse'], ['C', 'haute']]) {
+    await fetch(`${base}/api/tasks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ titre, priorite }),
+    });
+  }
+  const res = await fetch(`${base}/api/tasks?priorite=haute`);
+  const data = await res.json();
+  assert.strictEqual(data.length, 2);
+});

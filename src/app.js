@@ -42,6 +42,22 @@ app.get('/api/tasks', (req, res) => {
   res.json(taches);
 });
 
+// Statistiques des tâches
+// Cette route doit être déclarée AVANT /api/tasks/:id, sinon Express lit "stats" comme un id
+app.get('/api/tasks/stats', (req, res) => {
+  const terminees = taches.filter((t) => t.terminee).length;
+  res.json({
+    total: taches.length,
+    terminees,
+    enCours: taches.length - terminees,
+    parPriorite: {
+      basse: taches.filter((t) => t.priorite === 'basse').length,
+      normale: taches.filter((t) => t.priorite === 'normale').length,
+      haute: taches.filter((t) => t.priorite === 'haute').length,
+    },
+  });
+});
+
 // Une tâche par son id
 app.get('/api/tasks/:id', (req, res) => {
   const tache = taches.find((t) => t.id === Number(req.params.id));

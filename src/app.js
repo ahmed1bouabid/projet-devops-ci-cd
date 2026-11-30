@@ -34,12 +34,18 @@ app.get('/api/version', (req, res) => {
   });
 });
 
-// Liste des tâches (filtre possible : /api/tasks?priorite=haute)
+// Liste des tâches (filtres possibles : /api/tasks?priorite=haute et /api/tasks?q=texte)
 app.get('/api/tasks', (req, res) => {
+  let resultat = taches;
   if (req.query.priorite) {
-    return res.json(taches.filter((t) => t.priorite === req.query.priorite));
+    resultat = resultat.filter((t) => t.priorite === req.query.priorite);
   }
-  res.json(taches);
+  if (req.query.q) {
+    // recherche dans le titre, sans tenir compte des majuscules
+    const texte = String(req.query.q).toLowerCase();
+    resultat = resultat.filter((t) => t.titre.toLowerCase().includes(texte));
+  }
+  res.json(resultat);
 });
 
 // Statistiques des tâches

@@ -214,7 +214,8 @@ pipeline {
             --format 'table {{.Repository}}:{{.Tag}}\t{{.Size}}' | grep -v -- '-test' > reports/images.txt
 
           # Notes de version : commits depuis le tag précédent
-          precedent=$(git describe --tags --abbrev=0 "$TAG_NAME^" 2>/dev/null || true)
+          # Tag précédent : uniquement les tags valides vX.Y.Z (un tag mal formé comme v1.1 est ignoré)
+          precedent=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' "$TAG_NAME^" 2>/dev/null || true)
           {
             echo "# Notes de version $TAG_NAME"
             echo

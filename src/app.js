@@ -11,6 +11,9 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
 let taches = [];
 let prochainId = 1;
 
+// Niveaux de priorité acceptés pour une tâche
+const PRIORITES = ['basse', 'normale', 'haute'];
+
 function reinitialiser() {
   taches = [];
   prochainId = 1;
@@ -31,8 +34,11 @@ app.get('/api/version', (req, res) => {
   });
 });
 
-// Liste des tâches
+// Liste des tâches (filtre possible : /api/tasks?priorite=haute)
 app.get('/api/tasks', (req, res) => {
+  if (req.query.priorite) {
+    return res.json(taches.filter((t) => t.priorite === req.query.priorite));
+  }
   res.json(taches);
 });
 
@@ -51,7 +57,11 @@ app.post('/api/tasks', (req, res) => {
   if (!titre) {
     return res.status(400).json({ erreur: 'Le titre est obligatoire' });
   }
-  const tache = { id: prochainId++, titre, terminee: false };
+  const priorite = req.body.priorite || 'normale';
+  if (!PRIORITES.includes(priorite)) {
+    return res.status(400).json({ erreur: 'Priorité invalide (basse, normale ou haute)' });
+  }
+  const tache = { id: prochainId++, titre, priorite, terminee: false };
   taches.push(tache);
   res.status(201).json(tache);
 });
@@ -68,6 +78,12 @@ app.put('/api/tasks/:id', (req, res) => {
       return res.status(400).json({ erreur: 'Le titre est obligatoire' });
     }
     tache.titre = titre;
+  }
+  if (req.body.priorite !== undefined) {
+    if (!PRIORITES.includes(req.body.priorite)) {
+      return res.status(400).json({ erreur: 'Priorité invalide (basse, normale ou haute)' });
+    }
+    tache.priorite = req.body.priorite;
   }
   if (req.body.terminee !== undefined) {
     tache.terminee = Boolean(req.body.terminee);

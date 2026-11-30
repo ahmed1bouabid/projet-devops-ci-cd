@@ -19,6 +19,11 @@
   <p class="info" id="version">Chargement...</p>
   <form id="formulaire">
     <input id="titre" placeholder="Nouvelle tâche" required>
+    <select id="priorite">
+      <option value="basse">Basse</option>
+      <option value="normale" selected>Normale</option>
+      <option value="haute">Haute</option>
+    </select>
     <button type="submit">Ajouter</button>
   </form>
   <ul id="liste"></ul>
@@ -30,7 +35,7 @@
         'Version ' + v.version + ' | Node ' + v.node + ' | commit ' + v.commit;
       const taches = await (await fetch('/api/tasks')).json();
       document.getElementById('liste').innerHTML = taches
-        .map((t) => '<li>' + t.id + '. ' + t.titre + (t.terminee ? ' (terminée)' : '') + '</li>')
+        .map((t) => '<li>' + t.id + '. ' + t.titre + ' [' + t.priorite + ']' + (t.terminee ? ' (terminée)' : '') + '</li>')
         .join('');
     }
 
@@ -40,7 +45,7 @@
       await fetch('/api/tasks', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ titre: champ.value }),
+        body: JSON.stringify({ titre: champ.value, priorite: document.getElementById('priorite').value }),
       });
       champ.value = '';
       charger();

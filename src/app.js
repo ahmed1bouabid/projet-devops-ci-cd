@@ -51,6 +51,21 @@ app.get('/api/tasks/:id', (req, res) => {
   res.json(tache);
 });
 
+// Statistiques des tâches
+app.get('/api/tasks/stats', (req, res) => {
+  const terminees = taches.filter((t) => t.terminee).length;
+  res.json({
+    total: taches.length,
+    terminees,
+    enCours: taches.length - terminees,
+    parPriorite: {
+      basse: taches.filter((t) => t.priorite === 'basse').length,
+      normale: taches.filter((t) => t.priorite === 'normale').length,
+      haute: taches.filter((t) => t.priorite === 'haute').length,
+    },
+  });
+});
+
 // Création d'une tâche
 app.post('/api/tasks', (req, res) => {
   const titre = (req.body.titre || '').trim();

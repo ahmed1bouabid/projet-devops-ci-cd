@@ -120,3 +120,16 @@ test('GET /api/tasks/stats compte les tâches', async () => {
   assert.strictEqual(stats.total, 2);
   assert.strictEqual(stats.parPriorite.haute, 1);
 });
+
+test('GET /api/tasks?q=texte cherche dans les titres', async () => {
+  for (const titre of ['Relire le rapport', 'Préparer la vidéo', 'Envoyer le RAPPORT']) {
+    await fetch(`${base}/api/tasks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ titre }),
+    });
+  }
+  const res = await fetch(`${base}/api/tasks?q=rapport`);
+  const data = await res.json();
+  assert.strictEqual(data.length, 2);
+});

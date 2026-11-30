@@ -47,6 +47,7 @@ verifier "Création d'une tâche"     POST /api/tasks     201 '"titre":"Tâche s
 verifier "Liste des tâches"         GET  /api/tasks     200 'Tâche smoke test'
 verifier "Tâche inexistante"        GET  /api/tasks/999 404 'introuvable'
 verifier "Statistiques des tâches"  GET  /api/tasks/stats 200 '"total"'
+verifier "Recherche par titre"      GET  "/api/tasks?q=smoke" 200 'Tâche smoke test'
 
 TOTAL=$((REUSSIS + ECHECS))
 cat > "$JUNIT" <<EOF

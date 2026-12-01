@@ -60,3 +60,4 @@ scripts/smoke_test.sh http://127.0.0.1:3000 reports/smoke local
 - `dev` : branche d'intégration, chaque push lance le build complet.
 - `feature/*` : une branche par fonctionnalité, fusionnée dans `dev` par Pull Request.
 - Les versions sont des tags `vX.Y.Z` posés sur `main`.
+- Répétition de la démonstration du pipeline (01/12/2026)
